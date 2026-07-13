@@ -1,0 +1,50 @@
+# Reference compose file. install.sh generates this for you (with your values
+# filled in) at $SITE_AGENT_DIR/docker-compose.yml. This copy is here so you can
+# read the whole setup before running anything.
+#
+# To use it directly, export the variables (see .secrets that install.sh writes,
+# plus SERVER_IP / OWNER_EMAIL / PORT) and run: docker compose up -d
+services:
+  trip2g:
+    # Notes -> public HTML site. Open source: github.com/trip2g/trip2g
+    image: ghcr.io/trip2g/trip2g:latest
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8081}:8081"
+    environment:
+      LISTEN_ADDR: 0.0.0.0:8081
+      INTERNAL_LISTEN_ADDR: ":8082"
+      PUBLIC_URL: http://${SERVER_IP}:${PORT:-8081}
+      DB_FILE: /data/data.sqlite3
+      STORAGE_BACKEND: local
+      STORAGE_LOCAL_DIR: /data/storage
+      OWNER_EMAIL: ${OWNER_EMAIL}
+      JWT_SECRET: ${JWT_SECRET}
+      DATA_ENCRYPTION_KEY: ${ENC_KEY}
+      # Bare HTTP for now. Drop this once you put TLS in front (see README).
+      USER_TOKEN_INSECURE: "true"
+    volumes:
+      - trip2g-data:/data
+
+  hermes:
+    # The LLM agent (NousResearch). Digest-pinned public image.
+    image: nousresearch/hermes-agent:v2026.6.5@sha256:9ad3b04ec916ea2c2da22358fd43b024c788d74073210695af88bfc2e63869b4
+    # Without a command hermes starts an interactive REPL that exits with no TTY
+    # (crash loop). "gateway" is the long-running mode (messaging + cron).
+    command: ["gateway"]
+    restart: unless-stopped
+    depends_on:
+      - trip2g
+    environment:
+      HERMES_HOME: /opt/data
+      TRIP2G_URL: http://trip2g:8081
+      TRIP2G_TOKEN: ${TRIP2G_TOKEN}
+      PUBLIC_URL: http://${SERVER_IP}:${PORT:-8081}
+      # Optional chat interface:
+      # TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN}
+    volumes:
+      - hermes-data:/opt/data
+
+volumes:
+  trip2g-data:
+  hermes-data:

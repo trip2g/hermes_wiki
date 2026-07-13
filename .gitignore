@@ -1,0 +1,14 @@
+# Never commit secrets. This repo ships zero credentials — you supply your own.
+.secrets
+.env
+*.env
+auth.json
+auth_store.json
+codex-auth.json
+*.key
+*-key
+*.pem
+
+# Local install artifacts
+site-agent/
+data/
