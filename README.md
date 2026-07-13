@@ -79,7 +79,29 @@ later `http://<your-ip>:8081/hello_world` serves exactly that.
 
 For an always-on chat interface, set `TELEGRAM_BOT_TOKEN` (from @BotFather) and
 re-run the installer — then just message your bot ("write this down…",
-"make a page…").
+"make a page…"). Lock it to your own Telegram id with `TELEGRAM_ALLOWED_USERS`.
+
+## Talk to it with your voice
+
+Set `VOICE=1` and the installer adds a third container — a self-hosted
+speech-to-text engine ([Speaches](https://github.com/speaches-ai/speaches),
+faster-whisper large-v3, CPU, no GPU, OpenAI-compatible). After that you can
+send the bot a **Telegram voice message** — "сделай страницу про космическое
+кафе в тёмном дизайне" — and it transcribes the clip locally, builds the page,
+and replies with the link. Nothing leaves the box for transcription.
+
+```sh
+VOICE=1 \
+TELEGRAM_BOT_TOKEN=... \
+TELEGRAM_ALLOWED_USERS=<your-telegram-id> \
+OWNER_EMAIL=you@example.com \
+sh install.sh
+```
+
+Cost of the voice option: about **3 GB** (the Speaches image plus the whisper
+model, pulled once on first use) and a couple of GB of RAM while it transcribes.
+Leave `VOICE` unset for the lean two-container setup. Pick a lighter/faster model
+with `STT_MODEL` (e.g. `deepdml/faster-whisper-large-v3-turbo-ct2`).
 
 Owner login to the site (no SMTP needed):
 
@@ -122,7 +144,7 @@ trust-your-own-server version.
 
 | File | Purpose |
 |---|---|
-| `install.sh` | The `curl \| sh` entrypoint. Reads top-to-bottom. |
+| `install.sh` | The `curl \| sh` entrypoint. Reads top-to-bottom. Set `VOICE=1` for speech-to-text. |
 | `docker-compose.yml` | Reference compose (install.sh generates a filled-in copy). |
 | `skills/create-html-page.md` | The page-building skill seeded into the agent's vault. |
 | `LICENSE` | MIT. |
