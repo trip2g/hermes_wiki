@@ -132,6 +132,15 @@ This is the small, personal version. Be clear-eyed about the trade-offs:
 - **The openai SDK patch lives in the container, not the image.** Updating the
   hermes image reverts it — re-run `install.sh` afterwards to reapply.
 - **`hermes chat -q` is one-shot.** For a persistent interface, use Telegram.
+- **The Codex backend can be flaky.** Longer page builds sometimes hit
+  `Broken pipe` / "model provider failed after retries" from
+  `chatgpt.com/backend-api/codex` — an intermittent, backend-side issue. If it
+  persists, set `MODEL_SLUG=gpt-5.4` (or `gpt-5.3-codex`) and re-run; a shorter
+  model often streams more reliably on the same subscription.
+- **Voice needs headroom.** Transcription and the LLM both use the CPU; on a
+  small box a long clip can bump hermes' 30s transcription timeout. large-v3 is
+  the most accurate on Russian but the slowest — `STT_MODEL=deepdml/faster-whisper-large-v3-turbo-ct2`
+  trades a little accuracy for latency.
 
 ### Want isolation?
 
