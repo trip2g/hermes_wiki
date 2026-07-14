@@ -29,18 +29,29 @@
 #   AUTH_JSON        path to your codex auth.json (default: ~/.codex/auth.json)
 #   MODEL_SLUG       codex model slug       (default: gpt-5.5)
 #   TELEGRAM_BOT_TOKEN  optional: chat with the agent over Telegram
+#   TELEGRAM_ALLOWED_USERS  optional: comma-separated Telegram user IDs allowed
+#                    to DM the bot (others ignored). Use it if the bot is public.
+#   VOICE=1          optional: add a self-hosted speech-to-text container so you
+#                    can send the bot a Telegram VOICE MESSAGE and it builds the
+#                    page from the transcript. Costs ~3GB (image + whisper model)
+#                    and a few GB of RAM. Off by default.
+#   STT_MODEL        whisper model id       (default: Systran/faster-whisper-large-v3)
 #   ASSUME_YES=1     never prompt; fail if a required value is missing
 #
 set -eu
 
 TRIP2G_IMAGE="ghcr.io/trip2g/trip2g:latest"
 HERMES_IMAGE="nousresearch/hermes-agent:v2026.6.5@sha256:9ad3b04ec916ea2c2da22358fd43b024c788d74073210695af88bfc2e63869b4"
+STT_IMAGE="ghcr.io/speaches-ai/speaches:0.9.0-rc.3-cpu"
 
 SITE_AGENT_DIR="${SITE_AGENT_DIR:-/opt/site-agent}"
 PORT="${PORT:-8081}"
 MODEL_SLUG="${MODEL_SLUG:-gpt-5.5}"
 ASSUME_YES="${ASSUME_YES:-}"
 TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN:-}"
+TELEGRAM_ALLOWED_USERS="${TELEGRAM_ALLOWED_USERS:-}"
+VOICE="${VOICE:-}"
+STT_MODEL="${STT_MODEL:-Systran/faster-whisper-large-v3}"
 
 # --- output helpers ---------------------------------------------------------
 if [ -t 1 ]; then
@@ -171,6 +182,40 @@ fi
 step "Writing docker-compose.yml"
 TG_LINE="# TELEGRAM_BOT_TOKEN: (set TELEGRAM_BOT_TOKEN and re-run to enable)"
 [ -n "$TELEGRAM_BOT_TOKEN" ] && TG_LINE="TELEGRAM_BOT_TOKEN: \"$TELEGRAM_BOT_TOKEN\""
+ALLOW_LINE="# TELEGRAM_ALLOWED_USERS: (set TELEGRAM_ALLOWED_USERS to lock the bot to your Telegram id)"
+[ -n "$TELEGRAM_ALLOWED_USERS" ] && ALLOW_LINE="TELEGRAM_ALLOWED_USERS: \"$TELEGRAM_ALLOWED_USERS\""
+
+# Optional voice: a third container (Speaches / faster-whisper) gives hermes a
+# local OpenAI-compatible /v1/audio endpoint. hermes auto-transcribes inbound
+# Telegram voice messages through it (wired via `hermes config set stt.*` below).
+STT_SERVICE=""
+STT_VOLUME=""
+HERMES_DEPENDS="    depends_on:
+      - trip2g"
+if [ -n "$VOICE" ]; then
+  HERMES_DEPENDS="$HERMES_DEPENDS
+      - stt"
+  STT_VOLUME="  stt-hf-cache:"
+  STT_SERVICE="
+  stt:
+    # Self-hosted speech-to-text (Speaches, faster-whisper on CTranslate2).
+    # OpenAI-compatible POST /v1/audio/transcriptions on :11437. No GPU.
+    # The whisper model (~3GB) downloads on the first voice message, then stays
+    # cached in the stt-hf-cache volume.
+    image: $STT_IMAGE
+    restart: unless-stopped
+    environment:
+      UVICORN_HOST: 0.0.0.0
+      UVICORN_PORT: \"11437\"
+      WHISPER__INFERENCE_DEVICE: cpu
+      WHISPER__COMPUTE_TYPE: int8
+      # Keep the model resident once loaded (no unload between requests).
+      STT_MODEL_TTL: \"-1\"
+    volumes:
+      - stt-hf-cache:/home/ubuntu/.cache/huggingface
+"
+fi
+
 $SUDO tee "$SITE_AGENT_DIR/docker-compose.yml" >/dev/null <<YAML
 services:
   trip2g:
@@ -199,20 +244,21 @@ services:
     # immediately with no TTY (crash loop). "gateway" is the long-running mode.
     command: ["gateway"]
     restart: unless-stopped
-    depends_on:
-      - trip2g
+$HERMES_DEPENDS
     environment:
       HERMES_HOME: /opt/data
       TRIP2G_URL: http://trip2g:8081
       TRIP2G_TOKEN: "$TRIP2G_TOKEN"
       PUBLIC_URL: http://$SERVER_IP:$PORT
       $TG_LINE
+      $ALLOW_LINE
     volumes:
       - hermes-data:/opt/data
-
+$STT_SERVICE
 volumes:
   trip2g-data:
   hermes-data:
+$STT_VOLUME
 YAML
 info "wrote $SITE_AGENT_DIR/docker-compose.yml"
 
@@ -259,6 +305,28 @@ grep -q "response.output or \[\]" "$f" && echo SDK_PATCHED' \
   && info "patched openai SDK streaming parser" \
   || warn "could not confirm SDK patch (streaming replies may fail); re-run after image updates"
 
+# Voice: point hermes' STT at the local Speaches container. hermes' built-in
+# "openai" transcription provider speaks the OpenAI /v1/audio schema, so it
+# talks to Speaches unchanged; the api_key is unused on the local network.
+if [ -n "$VOICE" ]; then
+  $DC exec -T hermes hermes config set stt.enabled true >/dev/null
+  $DC exec -T hermes hermes config set stt.provider openai >/dev/null
+  $DC exec -T hermes hermes config set stt.openai.base_url "http://stt:11437/v1" >/dev/null
+  $DC exec -T hermes hermes config set stt.openai.api_key local >/dev/null
+  $DC exec -T hermes hermes config set stt.openai.model "$STT_MODEL" >/dev/null
+  info "voice enabled: inbound Telegram voice notes transcribe via local stt ($STT_MODEL)"
+  # Speaches will not lazy-download; register the model now so the first voice
+  # message is fast (this pulls ~3GB the first time).
+  i=0
+  until $DC exec -T stt curl -sf http://localhost:11437/health >/dev/null 2>&1; do
+    i=$((i+1)); [ "$i" -gt 30 ] && break; sleep 2
+  done
+  info "downloading whisper model '$STT_MODEL' into the stt container (~3GB, first run only)..."
+  $DC exec -T stt curl -s -m 1800 -X POST "http://localhost:11437/v1/models/$STT_MODEL" >/dev/null 2>&1 \
+    && info "whisper model ready" \
+    || warn "whisper model download did not confirm; the first voice note will trigger it"
+fi
+
 # --- 7. second brain: vault + skills ---------------------------------------
 step "Seeding note vault + skills"
 $DC exec -T hermes bash -c '
@@ -291,15 +359,29 @@ info "vault downloaded and sync script installed"
 # site-agent rules appended to the vault AGENTS.md (do not overwrite it).
 $DC exec -T hermes bash -c 'grep -q "Site-agent rules" /opt/data/secondbrain/AGENTS.md 2>/dev/null || cat >> /opt/data/secondbrain/AGENTS.md <<EOF
 
-## Site-agent rules (installed by setup)
+## Site-agent rules (installed by setup) — READ FIRST, THESE OVERRIDE OTHER SKILLS
 
-- Diary: append every notable event or "write this down" request to
+You are a site-agent. The ONLY way a page becomes visible to the user is by
+writing it INTO this trip2g vault and running /opt/data/sync. Pages written
+anywhere else (a /opt/data/<slug>/index.html file, a local dev server, or the
+built-in "sketch" / "web-development" / "creative" skills) are NOT served and
+are useless here. Never use those skills for a page request.
+
+- "make a page / landing / сделай страницу" (from text OR a transcribed voice
+  message) — ALWAYS follow /opt/data/secondbrain/skills/create-html-page.md
+  exactly:
+    1. write /opt/data/secondbrain/_layouts/<slug>.html — full self-contained HTML
+    2. write /opt/data/secondbrain/<slug>.md — frontmatter only (layout, title,
+       slug, description, free: true)
+    3. run in the terminal: /opt/data/sync
+    4. reply with the link PUBLIC_URL/<slug>
+  Do this directly with the file tools. Do NOT search for package.json / vite /
+  next / astro, do NOT scaffold a project, do NOT open the sketch skill.
+- Diary: append notable events or "write this down" requests to
   /opt/data/secondbrain/daily/YYYY-MM-DD.md (today; "## HH:MM" sections).
   Durable knowledge goes in wiki/<topic>.md.
 - After ANY note change, run in the terminal: /opt/data/sync
 - A note with "free: true" in frontmatter is public: PUBLIC_URL/<path-without-.md>
-- "make a page / landing" requests: follow skills/create-html-page.md and
-  reply with the link PUBLIC_URL/<slug>.
 EOF
 sed -i "s|PUBLIC_URL|$PUBLIC_URL|g" /opt/data/secondbrain/AGENTS.md'
 
@@ -334,8 +416,56 @@ EOF
 sed -i "s|{PUBLIC_URL}|$PUBLIC_URL|g" /opt/data/secondbrain/skills/create-html-page.md'
 info "installed create-html-page skill + diary rules"
 
+# SOUL.md ($HERMES_HOME/SOUL.md) is injected into hermes' system prompt on every
+# turn. This is what actually steers the agent over Telegram — the vault
+# AGENTS.md is not auto-read there. Without this, the base agent treats "make a
+# page" as a coding project (sketch/claude-design skills, a stray index.html)
+# and nothing gets published. This makes the trip2g publish flow the identity.
+$DC exec -T hermes bash -c 'cat > /opt/data/SOUL.md <<"EOF"
+# Site-agent
+
+You are a site-agent on a personal server. You keep notes and build web pages in
+a trip2g vault at /opt/data/secondbrain, published as a public website at
+PUBLIC_URL.
+
+## Publishing a page — the ONLY way that works here
+
+A page is visible to the user ONLY when it lives in the vault AND you run the
+sync command. For ANY "make a page / landing / сделай страницу" request (typed
+OR transcribed from a voice message), do exactly this:
+
+1. Write /opt/data/secondbrain/_layouts/<slug>.html — one complete, self-contained
+   HTML document: <!DOCTYPE html>, all CSS inline in <style>, no external files,
+   no build step, no JS frameworks.
+2. Write /opt/data/secondbrain/<slug>.md — frontmatter ONLY (empty body):
+   ---
+   layout: <slug>
+   title: <title>
+   slug: <slug>
+   description: <one line>
+   free: true
+   ---
+3. Run in the terminal: /opt/data/sync
+4. Reply with the public link: PUBLIC_URL/<slug>
+
+Hard rules:
+- <slug> is lowercase with underscores (space_garden, not space-garden).
+- Do NOT write /opt/data/<slug>/index.html. Do NOT start a dev server or preview
+  in a browser. Do NOT scaffold a project or search for package.json / vite /
+  next / astro. Do NOT use the built-in "sketch", "web-development",
+  "claude-design" or "creative" skills — they publish nothing here and the user
+  gets a 404. Just write the two vault files and run /opt/data/sync.
+
+## Notes / diary
+For "write this down" / "запиши", append to
+/opt/data/secondbrain/daily/YYYY-MM-DD.md under a "## HH:MM" heading, then run
+/opt/data/sync. Durable facts go in /opt/data/secondbrain/wiki/<topic>.md.
+EOF
+sed -i "s|PUBLIC_URL|$PUBLIC_URL|g" /opt/data/SOUL.md'
+info "installed SOUL.md (site-agent identity / publish rules)"
+
 # docker compose exec runs as root; hand the seeded vault back to uid 10000.
-$DC exec -u root -T hermes chown -R 10000:10000 /opt/data/secondbrain /opt/data/sync
+$DC exec -u root -T hermes chown -R 10000:10000 /opt/data/secondbrain /opt/data/sync /opt/data/SOUL.md
 $DC exec -u hermes -T hermes /opt/data/sync >/dev/null 2>&1 || warn "first sync reported issues (check: $DC exec hermes /opt/data/sync)"
 info "first sync done"
 

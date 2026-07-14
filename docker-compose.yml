@@ -42,9 +42,29 @@ services:
       PUBLIC_URL: http://${SERVER_IP}:${PORT:-8081}
       # Optional chat interface:
       # TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN}
+      # Lock the bot to your own Telegram id(s), comma-separated:
+      # TELEGRAM_ALLOWED_USERS: "123456789"
     volumes:
       - hermes-data:/opt/data
+
+  # Optional voice: run `install.sh` with VOICE=1 and it adds this third
+  # container. It gives hermes a local OpenAI-compatible speech-to-text endpoint
+  # (Speaches / faster-whisper large-v3, CPU, no GPU) at http://stt:11437/v1, and
+  # wires it via `hermes config set stt.*`. Send the bot a Telegram VOICE message
+  # and it transcribes the clip locally, then builds the page. Costs ~3GB.
+  # stt:
+  #   image: ghcr.io/speaches-ai/speaches:0.9.0-rc.3-cpu
+  #   restart: unless-stopped
+  #   environment:
+  #     UVICORN_HOST: 0.0.0.0
+  #     UVICORN_PORT: "11437"
+  #     WHISPER__INFERENCE_DEVICE: cpu
+  #     WHISPER__COMPUTE_TYPE: int8
+  #     STT_MODEL_TTL: "-1"
+  #   volumes:
+  #     - stt-hf-cache:/home/ubuntu/.cache/huggingface
 
 volumes:
   trip2g-data:
   hermes-data:
+  # stt-hf-cache:   # uncomment with the stt service (VOICE=1)
